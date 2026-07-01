@@ -1,9 +1,9 @@
----
+--
 title: "CDK7 PRISM analysis"
 author: "Clemens Hug"
 date: "2026-02-06"
 output: html_document
----
+--
 
 
 ```{r setup, include=FALSE}
@@ -28,6 +28,7 @@ library(openxlsx)
 library(ggrastr)
 library(ashr)
 library(systemfonts)
+library(readxl)
 
 conflicts_prefer(
   dplyr::filter,
@@ -354,6 +355,60 @@ ggsave(
 )
 ```
 
+### Checking for difference in variance
+
+```{r}
+run_variance_test <- function(
+  x, y, B = 1e5
+) {
+  if (length(x) != length(y))
+    stop("error")
+  n <- length(x)
+
+  disp <- IQR
+
+  # statistic = log ratio of dispersions (symmetric; sign tells direction)
+  stat <- function(a, b) log(disp(a) / disp(b))
+
+  obs <- stat(x, y)
+
+  perm <- numeric(B)
+  for (i in seq_len(B)) {
+    swap <- runif(n) < 0.5
+    xa <- ifelse(swap, y, x)
+    ya <- ifelse(swap, x, y)
+    perm[i] <- stat(xa, ya)
+  }
+
+  # two-sided p-value
+  p_perm <- (1 + sum(abs(perm) >= abs(obs))) / (B + 1)
+
+  list(
+    obs = obs,
+    p_perm = p_perm,
+    IQR_x = IQR(x),
+    IQR_y = IQR(y)
+  )
+}
+
+withr::with_seed(
+  42,
+  variance_res <- auc_comparison |>
+    filter(filtered == "Included") |>
+    group_by(compound_1, compound_2) |>
+    summarize(
+      res = list(
+        run_variance_test(
+          auc_1, auc_2
+        )
+      ),
+      .groups = "drop"
+    )
+) |>
+  unnest_wider(res)
+
+```
+
 ## Fitting lineage model
 
 Removing lineages that don't have data for all three compounds.
@@ -518,7 +573,7 @@ p
 
 ggsave(
   file.path(plot_dir, "auc_by_lineage_alpha_v2.pdf"),
-  p, width = 8, height = 4.5
+  p, width = 7, height = 4.5
 )
 ```
 
@@ -850,28 +905,6 @@ qs_save(
 # model_res_raw <- qs_read(
 #   file.path(result_dir, "model_res_raw_v2.qs2")
 # )
-
-model_res_rank_raw <- input_data |>
-  mutate(
-    model_out = future_map(
-      data,
-      \(data) run_model(
-        data,
-        aoc ~ expression * pert_name + (1 | lineage),
-        random_effects = TRUE,
-        REML = TRUE,
-        lmer.df = "kenward-roger",
-        rank_transform = TRUE
-      ),
-      .progress = TRUE,
-      .options = furrr_options(seed = 42)
-    )
-  )
-
-qs_save(
-  model_res_rank_raw,
-  file.path(result_dir, "model_res_rank_raw.qs")
-)
 ```
 
 
@@ -1047,30 +1080,6 @@ model_equivalence <- model_res_raw |>
   )
 ```
 
-```{r}
-model_res_pairwise_rank <- model_res_rank_raw |>
-  transmute(
-    gene,
-    pairwise_res = map(model_out, "pairwise_res")
-  ) |>
-  unnest(pairwise_res) |>
-  mutate(
-    padj = p.adjust(p.value, method = "fdr"),
-    direction = if_else(estimate > 0, "positive", "negative")
-  )
-
-model_slopes_rank <- model_res_rank_raw |>
-  transmute(
-    gene,
-    model_slopes = map(model_out, "model_by_compound")
-  ) |>
-  unnest(model_slopes) |>
-  mutate(
-    padj = p.adjust(p.value, method = "fdr"),
-    direction = if_else(expression.trend > 0, "positive", "negative")
-  )
-```
-
 ### Without MDR filtering
 
 ```{r}
@@ -1132,29 +1141,11 @@ model_res_raw_sans_mdr_filtering <- map(
 
 qs_save(
   model_res_raw_sans_mdr_filtering,
-  file.path(result_dir, "model_res_raw_sans_mdr_filtering.qs2")
+  file.path(result_dir, "model_res_raw_sans_mdr_filtering_v2.qs2")
 )
-
-model_res_rank_raw <- input_data_sans_mdr_filtering |>
-  mutate(
-    model_out = future_map(
-      data,
-      \(data) run_model(
-        data,
-        auc ~ expression * pert_name + (1 | lineage),
-        random_effects = TRUE,
-        REML = TRUE,
-        lmer.df = "kenward-roger",
-        rank_transform = TRUE
-      ),
-      .progress = TRUE,
-      .options = furrr_options(seed = 42)
-    )
-  )
-qs_save(
-  model_res_rank_raw,
-  file.path(result_dir, "model_res_rank_raw_no_mdr_filtering.qs")
- )
+# model_res_raw_sans_mdr_filtering <- qs_read(
+#   file.path(result_dir, "model_res_raw_sans_mdr_filtering_v2.qs2")
+# )
 ```
 
 
@@ -1166,8 +1157,10 @@ qs_save(
 
 
 ```{r}
-model_mdr_included_res_pairwise_ <- model_res_raw2 |>
+model_mdr_included_res_pairwise_ <- model_res_raw_sans_mdr_filtering |>
+  bind_rows(.id = "dataset") |>
   transmute(
+    dataset,
     gene,
     pairwise_res = map(model_out, "pairwise_res")
   ) |>
@@ -1177,15 +1170,17 @@ model_mdr_included_res_pairwise_ <- model_res_raw2 |>
     direction = if_else(estimate > 0, "positive", "negative")
   )
 
-model_mdr_included_slopes <- model_res_raw2 |>
+model_mdr_included_slopes <- model_res_raw_sans_mdr_filtering |>
+  bind_rows(.id = "dataset") |>
   transmute(
+    dataset,
     gene,
     model_slopes = map(model_out, "model_by_compound")
   ) |>
   unnest(model_slopes) |>
   mutate(
     padj = p.adjust(p.value, method = "fdr"),
-    direction = if_else(expression.trend > 0, "positive", "negative")
+    direction = if_else(assay_value.trend > 0, "positive", "negative")
   )
 ```
 
@@ -1225,16 +1220,12 @@ ggsave(
 
 
 ```{r}
-plot_auc_expression_corr <- function(gene, dataset = "Expression", rank_transform = FALSE, mdr_filtering = TRUE) {
-  if (mdr_filtering) {
-    id <- get_model_input_data(
-      dataset,
-      gene,
-      cell_lines_filtered$depmap_id
-    )
-  } else {
-    id <- input_data_sans_mdr_filtering
-  }
+plot_auc_expression_corr <- function(gene, dataset = "Expression", mdr_filtering = TRUE) {
+  id <- get_model_input_data(
+    dataset,
+    gene,
+    if (mdr_filtering) cell_lines_filtered$depmap_id else cell_lines_sans_mdr_filtering$depmap_id
+  )
   scatter_df <- id |>
     filter(.data$gene == .env$gene) |>
     unnest(data) |>
@@ -1247,33 +1238,18 @@ plot_auc_expression_corr <- function(gene, dataset = "Expression", rank_transfor
         duplicate_keys_right = "warn"
       )
     )
-  if (rank_transform) {
-    scatter_df <- scatter_df |>
-      mutate(
-        across(
-          c(aoc, expression),
-          rank
-        )
+  if (mdr_filtering) {
+    slope_df <- model_slopes |>
+      filter(
+        .data$gene == .env$gene,
+        .data$dataset == .env$dataset
       )
-    slope_df <- model_slopes_rank |>
+  } else {
+    slope_df <- model_mdr_included_slopes |>
       filter(
         .data$dataset == .env$dataset,
         .data$gene == .env$gene
       )
-  } else {
-    if (mdr_filtering) {
-      slope_df <- model_slopes |>
-        filter(
-          .data$gene == .env$gene,
-          .data$dataset == .env$dataset
-        )
-    } else {
-      slope_df <- model_mdr_included_slopes |>
-        filter(
-          .data$dataset == .env$dataset,
-          .data$gene == .env$gene
-        )
-    }
   }
   ggplot(
     scatter_df,
@@ -1328,6 +1304,7 @@ plot_auc_expression_corr <- function(gene, dataset = "Expression", rank_transfor
 }
 
 plot_auc_expression_corr("ABCB1", mdr_filtering = FALSE)
+plot_auc_expression_corr("ABCB1", mdr_filtering = TRUE)
 plot_auc_expression_corr("IFITM-composite", mdr_filtering = TRUE)
 plot_auc_expression_corr("WDR54")
 plot_auc_expression_corr("IFITM1")
@@ -1352,11 +1329,17 @@ dir.create(
 
 p <- plot_auc_expression_corr("ABCB1", mdr_filtering = FALSE)
 ggsave(
-  file.path(plot_dir, "gene_aoc_correlation", "ABCB1_v2.pdf"),
+  file.path(plot_dir, "gene_aoc_correlation", "ABCB1_v3.pdf"),
   p, width = 7, height = 4
 )
 
-p <- plot_auc_expression_corr("IFITM-composite")
+p <- plot_auc_expression_corr("ABCB1", mdr_filtering = TRUE)
+ggsave(
+  file.path(plot_dir, "gene_aoc_correlation", "ABCB1_filtered_v3.pdf"),
+  p, width = 7, height = 4
+)
+
+p <- plot_auc_expression_corr("IFITM-composite", mdr_filtering = TRUE)
 ggsave(
   file.path(plot_dir, "gene_aoc_correlation", "IFITM-composite.pdf"),
   p, width = 7, height = 4
@@ -1421,29 +1404,36 @@ model_slopes |>
 ### Slopes
 
 ```{r}
+NEGLOG_PADJ_CENSORING_THRESHOLD <- 9
+SLOPE_CENSORING_THRESHOLD <- 5
+
 ps <- group_modify(
   group_by(model_slopes, dataset),
   \(df, key) {
     p <- ggplot(
       df |>
         mutate(
-          p_censored = -log10(padj) > 9,
-          neglog10_padj = pmin(-log10(padj), 9),
+          neglog10_padj = pmin(-log10(padj), NEGLOG_PADJ_CENSORING_THRESHOLD),
+          assay_value_trend_clamped = pmax(
+            pmin(assay_value.trend, SLOPE_CENSORING_THRESHOLD),
+            -SLOPE_CENSORING_THRESHOLD
+          ),
+          censored_dir = case_when(
+            -log10(padj) > NEGLOG_PADJ_CENSORING_THRESHOLD ~ "top",
+            assay_value.trend > SLOPE_CENSORING_THRESHOLD ~ "right",
+            assay_value.trend < -SLOPE_CENSORING_THRESHOLD ~ "left",
+            TRUE ~ "none"
+          ),
           signif_direction = case_when(
             padj > 0.05 ~ "not significant",
             assay_value.trend > 0 ~ "positive",
             assay_value.trend < 0 ~ "negative",
             TRUE ~ NA_character_
-          ),
-          assay_value.trend = case_when(
-            assay_value.trend < -10 ~ min(assay_value.trend[assay_value.trend > -10], na.rm = TRUE),
-            assay_value.trend > 10 ~ max(assay_value.trend[assay_value.trend < 10], na.rm = TRUE),
-            TRUE ~ assay_value.trend
           )
         ) |>
         arrange(desc(padj), desc(p.value)),
       aes(
-        x = assay_value.trend,
+        x = assay_value_trend_clamped,
         y = neglog10_padj
       )
     ) +
@@ -1455,7 +1445,7 @@ ps <- group_modify(
       rasterize(geom_point(
         aes(
           color = signif_direction,
-          shape = p_censored
+          shape = censored_dir
         ),
         alpha = .6
       ), dpi = 300, dev = "ragg_png") +
@@ -1477,8 +1467,10 @@ ps <- group_modify(
       ) +
       scale_shape_manual(
         values = c(
-          `TRUE` = 17,
-          `FALSE` = 16
+          "none" = 16,
+          "top" = 17,
+          "left" = 60,
+          "right" = 62
         ),
         guide = "none"
       ) +
@@ -1523,246 +1515,13 @@ pwalk(
     )
   }
 )
-
-ggsave(
-  file.path(plot_dir, "volcano_slopes_v3.pdf"),
-  p, width = 7, height = 10
-)
 ```
 
-Color YKL and YNW separately
+Color by initial volcano classes
 
-```{r}
-model_slopes_classes <- model_slopes |>
-  mutate(
-    p_censored = -log10(padj) > 12,
-    neglog10_padj = pmin(-log10(padj), 12),
-    signif_direction = case_when(
-      padj > 0.05 ~ "not significant",
-      expression.trend > 0 ~ "positive",
-      expression.trend < 0 ~ "negative",
-      TRUE ~ NA_character_
-    )
-  ) |>
-  arrange(desc(padj), desc(p.value))
-
-p <- ggplot(
-  model_slopes_classes,
-  aes(
-    x = expression.trend,
-    y = neglog10_padj
-  )
-) +
-  geom_vline(
-    xintercept = 0,
-    linetype = "dashed",
-    color = "grey"
-  ) +
-  rasterize(geom_point(
-    aes(
-      color = signif_direction,
-      shape = p_censored
-    ),
-    alpha = .6
-  ), dpi = 300, dev = "ragg_png") +
-  geom_text_repel(
-    data = \(x) arrange(x, p.value) |>
-      filter(padj < 0.05) |>
-      mutate(
-        direction = if_else(
-          expression.trend > 0, "positive", "negative"
-        )
-      ) |>
-      group_by(pert_name, direction) |>
-      slice_head(n = 20),
-    aes(label = gene),
-    size = 1.5,
-    max.overlaps = Inf,
-    max.iter = 1e6,
-    seed = 42
-  ) +
-  scale_shape_manual(
-    values = c(
-      `TRUE` = 17,
-      `FALSE` = 16
-    ),
-    guide = "none"
-  ) +
-  scale_color_manual(
-    values = c(
-      "positive" = paletteer::paletteer_c("ggthemes::Orange-Blue Diverging", 10)[3],
-      "negative" = paletteer::paletteer_c("ggthemes::Orange-Blue Diverging", 10)[10],
-      "not significant" = "black"
-    ),
-    guide = guide_legend(
-      override.aes = list(
-        shape = 16
-      )
-    )
-    # values = c(
-    #   "TRUE" = "red",
-    #   "FALSE" = "black"
-    # ),
-    # guide = "none"
-  ) +
-  scale_y_continuous(
-    expand = expansion(mult = c(0, .05))
-  ) +
-  facet_wrap(
-    ~pert_name,
-    axes = "all", axis.labels = "margins",
-    scales = "free_y"
-  ) +
-  labs(
-    x = "Slope", y = "-log10(adj. p-value)"
-  )
-p
-
-ggsave(
-  file.path(plot_dir, "volcano_slopes.pdf"),
-  p, width = 7, height = 4
-)
-```
-
-
-### Slope differences (pairwise comparisons)
-
-```{r}
-p <- ggplot(
-  model_res_pairwise |>
-    mutate(
-      p_censored = -log10(padj) > 10,
-      neglog10_padj = pmin(-log10(padj), 10),
-      signif_direction = case_when(
-        padj > 0.05 ~ "not significant",
-        estimate > 0 ~ "positive",
-        estimate < 0 ~ "negative",
-        TRUE ~ NA_character_
-      )
-    ) |>
-    arrange(desc(padj), desc(p.value)),
-  aes(
-    x = estimate,
-    y = neglog10_padj
-  )
-) +
-  rasterize(geom_point(
-    aes(
-      color = signif_direction,
-      shape = p_censored
-    ),
-    alpha = .6
-  ), dpi = 300, dev = "ragg_png") +
-  geom_text_repel(
-    data = \(x) arrange(x, p.value) |>
-      mutate(
-        direction = if_else(
-          estimate > 0, "positive", "negative"
-        )
-      ) |>
-      filter(padj < 0.05) |>
-      group_by(contrast, direction) |>
-      slice_head(n = 20),
-    aes(label = gene),
-    size = 1.5,
-    max.overlaps = Inf,
-    max.iter = 1e6,
-    seed = 42
-  ) +
-  scale_shape_manual(
-    values = c(
-      `TRUE` = 17,
-      `FALSE` = 16
-    ),
-    guide = "none"
-  ) +
-  scale_color_manual(
-    values = c(
-      "positive" = paletteer::paletteer_c("ggthemes::Orange-Blue Diverging", 10)[3],
-      "negative" = paletteer::paletteer_c("ggthemes::Orange-Blue Diverging", 10)[10],
-      "not significant" = "black"
-    )
-    # values = c(
-    #   "TRUE" = "red",
-    #   "FALSE" = "black"
-    # ),
-    # guide = "none"
-  ) +
-  facet_wrap(
-    ~contrast,
-    axes = "all", axis.labels = "margins",
-    scales = "free_y"
-  ) +
-  labs(
-    x = "Slope difference", y = "-log10(adj. p-value)"
-  )
-p
-
-ggsave(
-  file.path(plot_dir, "volcano_pairwise.pdf"),
-  p, width = 7, height = 3.5
-)
-```
-
-
-### Without MDR filtering
-
-```{r}
-p <- ggplot(
-  model_mdr_included_slopes,
-  aes(
-    x = expression.trend,
-    y = -log10(padj)
-  )
-) +
-  rasterize(geom_point(
-    aes(
-      color = padj < 0.05
-    ),
-    shape = 16,
-    alpha = .6
-  ), dpi = 300, dev = "ragg_png") +
-  geom_text_repel(
-    data = \(x) arrange(x, p.value) |>
-      filter(padj < 0.05) |>
-      mutate(
-        direction = if_else(
-          expression.trend > 0, "positive", "negative"
-        )
-      ) |>
-      group_by(pert_name, direction) |>
-      slice_head(n = 20),
-    aes(label = gene),
-    size = 1.5,
-    max.overlaps = Inf
-  ) +
-  scale_color_manual(
-    values = c(
-      "TRUE" = "red",
-      "FALSE" = "black"
-    ),
-    guide = "none"
-  ) +
-  facet_wrap(
-    ~pert_name,
-    axes = "all", axis.labels = "margins",
-    scales = "free"
-  ) +
-  labs(
-    x = "Slope", y = "-log10(adj. p-value)"
-  )
-p
-
-ggsave(
-  file.path(plot_dir, "volcano_slopes_no_filtering.pdf"),
-  p, width = 7, height = 4
-)
-```
-
-
-## Single compound vs comparison
-
-### Single slope vs slope difference
+In some rare cases there is a significant difference between compounds
+(pairwise padj < .05) but neither for compound A nor B the individual
+slopes are significant, also making them gray
 
 ```{r}
 model_res_pairwise_with_rev <- model_res_pairwise |>
@@ -1788,281 +1547,6 @@ model_res_pairwise_with_rev <- model_res_pairwise |>
       select(-pert_name_temp)
   )
 
-res_pairs_vs_single <- power_inner_join(
-    model_res_pairwise_with_rev,
-    model_slopes,
-    by = c("gene", "pert_name_1" = "pert_name"),
-    check = check_specs(
-      unmatched_keys_left = "warn",
-      unmatched_keys_right = "warn",
-      duplicate_keys_right = "warn"
-    ),
-    suffix = c("_pairwise", "_slope")
-  ) |>
-  mutate(
-    direction_combined = case_when(
-      padj_pairwise > .05 ~ "not significant",
-      direction_pairwise == "positive" & direction_slope == "positive" ~ "both positive",
-      direction_pairwise == "negative" & direction_slope == "negative" ~ "both negative",
-      direction_pairwise == "positive" & direction_slope == "negative" ~ "positive negative",
-      direction_pairwise == "negative" & direction_slope == "positive" ~ "negative positive",
-      TRUE ~ NA_character_
-    ) |>
-      factor(
-        levels = c(
-          "both positive",
-          "both negative",
-          "positive negative",
-          "negative positive",
-          "not significant"
-        )
-      )
-  )
-
-
-p <- ggplot(
-  res_pairs_vs_single |>
-    filter(
-      pert_name_1 %in% c("YNW-10-135", "YKL-5-124"),
-      pert_name_2 %in% c("YNW-10-135", "YKL-5-124")
-    ) |>
-    arrange(desc(padj_pairwise), desc(p.value_pairwise)),
-  aes(
-    x = expression.trend_shrunk,
-    y = estimate_shrunk
-  )
-) +
-  geom_vline(
-    xintercept = 0,
-    linetype = "dashed",
-    color = "grey50"
-  ) +
-  geom_hline(
-    yintercept = 0,
-    linetype = "dashed",
-    color = "grey50"
-  ) +
-  rasterize(geom_point(
-    aes(
-      color = direction_combined,
-      text = gene
-    ),
-    alpha = .6,
-    shape = 16
-  ), dpi = 300, dev = "ragg_png") +
-  geom_text_repel(
-    # data = \(df) {
-    #   # browser()
-    #   arrange(df, padj_pairwise, p.value_pairwise) |>
-    #   group_by(pert_name, direction_pairwise, direction_slope) |>
-    #   mutate(
-    #     gene_label = if_else(
-    #       seq_len(n()) <= 10 & padj_pairwise < 0.05,
-    #       gene, ""
-    #     )
-    #   ) |>
-    #   ungroup()
-    # },
-    data = \(df) {
-      arrange(df, padj_pairwise, p.value_pairwise) |>
-        group_by(pert_name_1, pert_name_2, direction_combined) |>
-        filter(padj_pairwise < 0.05) |>
-        slice_head(n = 10) |>
-        ungroup() |>
-        mutate(
-          gene_label = gene
-        )
-    },
-    aes(label = gene_label),
-    size = 1.5,
-    max.overlaps = Inf,
-    max.iter = 1e7,
-    seed = 42,
-    min.segment.length = 0
-  ) +
-  scale_y_continuous(
-    expand = expansion(mult = c(.1, .1))
-  ) +
-  scale_color_manual(
-    values = c(
-      "both positive" = "#e7967d",
-      "both negative" =  "#2B5C8AFF",
-      "positive negative" = "#e84271",
-      "negative positive" = "#266B3EFF",
-      "not significant" = "black"
-    )
-  ) +
-  facet_wrap(
-    ~paste(pert_name_1, "vs", pert_name_2),
-    axes = "all", axis.labels = "margins",
-    scales = "free"
-  ) +
-  labs(
-    x = "Slope\nAOC vs gene expression",
-    y = "Pairwise slope difference\n(YNW-10-135 vs YKL-5-124)"
-  ) +
-  theme(
-    strip.clip = "off"
-  )
-
-ggsave(
-  file.path(plot_dir, "pairwise_vs_slopes.pdf"),
-  p, width = 4, height = 3
-)
-
-library(plotly)
-
-ggplotly(p, tooltip = "text")
-```
-
-### Slope comparison for both compounds
-
-```{r}
-
-res_pairs_vs_single_both <- power_inner_join(
-    model_res_pairwise_with_rev,
-    model_slopes,
-    by = c("dataset", "gene", "pert_name_1" = "pert_name"),
-    check = check_specs(
-      unmatched_keys_left = "warn",
-      unmatched_keys_right = "warn",
-      duplicate_keys_right = "warn"
-    ),
-    suffix = c("_pairwise", "")
-) |>
-  power_inner_join(
-    model_slopes,
-    by = c("dataset", "gene", "pert_name_2" = "pert_name"),
-    check = check_specs(
-      unmatched_keys_left = "warn",
-      unmatched_keys_right = "warn",
-      duplicate_keys_right = "warn"
-    ),
-    suffix = c("_1", "_2")
-  ) |>
-  mutate(
-    direction_pairwise_sign = case_when(
-      padj_pairwise > .05 | (padj_1 > .05 & padj_2 > .05) ~ "not significant",
-      direction_pairwise == "positive" ~ "positive",
-      direction_pairwise == "negative" ~ "negative",
-      TRUE ~ NA_character_
-    )
-  )
-
-p <- ggplot(
-  res_pairs_vs_single_both |>
-    filter(
-      pert_name_1 == "YNW-10-135",
-      pert_name_2 == "YKL-5-124"
-    ) |>
-    arrange(desc(padj_pairwise), desc(p.value_pairwise)),
-  aes(
-    x = pmax(expression.trend_shrunk_1, -.035),
-    y = expression.trend_shrunk_2
-  )
-) +
-  geom_vline(
-    xintercept = 0,
-    linetype = "dashed",
-    color = "grey50"
-  ) +
-  geom_hline(
-    yintercept = 0,
-    linetype = "dashed",
-    color = "grey50"
-  ) +
-  rasterize(geom_text(
-    aes(
-      color = direction_pairwise_sign,
-      label = if_else(
-        expression.trend_shrunk_1 < -.035,
-        "◀",
-        "●"
-        # "\uf0d9",   # fa-caret-left
-        # "\uf111"    # fa-circle
-        # "caret-left",
-        # "circle"
-      ),
-      size = if_else(
-        expression.trend_shrunk_1 < -.035,
-        4,
-        6
-      )
-    ),
-    alpha = .6,
-    size.unit = "pt"
-  ), dpi = 300, dev = "ragg_png") +
-  geom_text_repel(
-    data = \(df) {
-      # browser()
-      arrange(df, padj_pairwise, p.value_pairwise) |>
-      group_by(pert_name_1, pert_name_2, direction_1, direction_2) |>
-      mutate(
-        gene_label = if_else(
-          seq_len(n()) <= 10 & padj_pairwise < 0.05,
-          gene, ""
-        )
-      ) |>
-      ungroup()
-    },
-    # data = \(df) {
-    #   arrange(df, padj_pairwise, p.value_pairwise) |>
-    #     group_by(pert_name_1, pert_name_2, direction_combined) |>
-    #     filter(padj_pairwise < 0.05) |>
-    #     slice_head(n = 10) |>
-    #     ungroup() |>
-    #     mutate(
-    #       gene_label = gene
-    #     )
-    # },
-    aes(label = gene_label),
-    size = 1.5,
-    max.overlaps = Inf,
-    max.iter = 1e7,
-    seed = 42
-    # min.segment.length = 0,
-  ) +
-  scale_x_continuous(
-    expand = expansion(mult = c(.01, .01))
-  ) +
-  scale_y_continuous(
-    expand = expansion(mult = c(.05, .05))
-  ) +
-  scale_color_manual(
-    values = c(
-      "positive" = paletteer::paletteer_c("ggthemes::Sunset-Sunrise Diverging", 10)[10],
-      "negative" =  paletteer::paletteer_c("ggthemes::Sunset-Sunrise Diverging", 10)[1],
-      "not significant" = "black"
-    ),
-    guide = guide_legend(
-      override.aes = list(
-        label = "."
-      )
-    )
-  ) +
-  scale_size_identity() +
-  # coord_equal() +
-  labs(
-    x = "AOC vs gene expression\nYNW-10-135",
-    y = "AOC vs gene expression\nYKL-5-124"
-  )
-
-
-ggsave(
-  file.path(plot_dir, "slopes_comparison.pdf"),
-  p, width = 4.5, height = 4
-)
-
-# plotly::ggplotly(p, tooltip = "text")
-```
-
-Color by initial volcano classes
-
-In some rare cases there is a significant difference between compounds
-(pairwise padj < .05) but neither for compound A nor B the individual
-slopes are significant, also making them gray
-
-```{r}
 res_pairs_vs_single_both <- power_inner_join(
     model_res_pairwise_with_rev,
     model_slopes,
@@ -2123,14 +1607,21 @@ direction_combined_colors <- c(
   )
 
 ps <- group_modify(
-  group_by(res_pairs_vs_single_both, dataset),
+  res_pairs_vs_single_both |>
+    semi_join(
+      tribble(
+        ~pert_name_1, ~pert_name_2,
+        "YNW-10-135", "YKL-5-124",
+        "YNW-10-135", "YNW-042",
+        "YKL-5-124", "YNW-042"
+      )
+    ) |>
+    group_by(
+      dataset, pert_name_1, pert_name_2
+    ),
   \(df, key) {
     p <- ggplot(
       df |>
-        filter(
-          pert_name_1 == "YNW-10-135",
-          pert_name_2 == "YKL-5-124"
-        ) |>
         mutate(
           censored = case_when(
             expression.trend_shrunk_1 < -.04 ~ "left",
@@ -2177,7 +1668,7 @@ ps <- group_modify(
         data = \(df) {
           # browser()
           arrange(df, padj_pairwise, p.value_pairwise) |>
-          group_by(pert_name_1, pert_name_2, direction_1, direction_2) |>
+          group_by(direction_1, direction_2) |>
           mutate(
             gene_label = if_else(
               direction_combined != "not significant" & cumsum(padj_pairwise < 0.05) <= 10,
@@ -2213,8 +1704,8 @@ ps <- group_modify(
       scale_size_identity() +
       coord_equal() +
       labs(
-        x = "AOC vs gene expression\nYNW-10-135",
-        y = "AOC vs gene expression\nYKL-5-124"
+        x = paste0("AOC vs gene expression\n", key$pert_name_1),
+        y = paste0("AOC vs gene expression\n", key$pert_name_2)
       )
     tibble(p = list(p))
   }
@@ -2222,17 +1713,27 @@ ps <- group_modify(
 
 pwalk(
   ps,
-  \(p, dataset) {
+  \(p, pert_name_1, pert_name_2, dataset) {
     ggsave(
-      file.path(plot_dir, paste0("slopes_comparison_colored_classes_", dataset, ".pdf")),
+      file.path(plot_dir, paste0("slopes_comparison_colored_classes_", pert_name_1, "_", pert_name_2, "_", dataset, ".pdf")),
       p, width = 5, height = 3.5
     )
   }
 )
 
-library(plotly)
-ggplotly(p) |>
-  toWebGL()
+# library(plotly)
+# ggplotly(ps$p[[9]]) |>
+#   toWebGL()
+
+res_pairs_vs_single_both |>
+  filter(
+    pert_name_1 == "YNW-10-135",
+    pert_name_2 == "YNW-042",
+    expression.trend_shrunk_1 < -.04,
+    dataset == "Expression"
+  ) |>str()
+
+plot_auc_expression_corr("WDPCP", dataset = "Expression", mdr_filtering = TRUE)
 ```
 
 
@@ -3219,3 +2720,135 @@ saveWorkbook(
 * Color points in Volcano by direction
 * Plot comparison between slopes separately for both compounds, slope in compound
   vs slope difference YKL vs YNW
+
+
+## Compare PRISM vs GR
+
+```{r}
+gr_breast_raw <- syn("syn75379964") |>
+  read_excel()
+
+gr_ovarian_raw <- syn("syn68499802") %>%
+  read_csv() %>%
+  mutate(neglog_GR50 = -log10(GR50)) %>%
+  select(
+    cell_line, agent, GR50, GRmax, GR_AOC, neglog_GR50
+  )
+
+gr_combined <- bind_rows(
+  breast = gr_breast_raw,
+  ovarian = gr_ovarian_raw,
+  .id = "gr_dataset"
+)
+
+gr_cell_line_meta <- bind_rows(
+  select(gr_breast_raw, cell_line),
+  select(gr_ovarian_raw, cell_line)
+) |>
+  distinct() |>
+  transmute(
+    cell_line_gr = cell_line,
+    cell_line_gr_norm = str_remove(cell_line_gr, "[^0-9A-Za-z]+") |>
+      str_to_upper()
+  ) |>
+  power_inner_join(
+    cell_line_meta |>
+      transmute(
+        depmap_id,
+        lineage,
+        stripped_cell_line_name,
+        cell_line_depmap_norm = str_remove(stripped_cell_line_name, "[^0-9A-Za-z]+") |>
+          str_to_upper(),
+        cell_line_depmap = cell_line_name
+      ),
+    by = c("cell_line_gr_norm" = "cell_line_depmap_norm"),
+    check = check_specs(
+      unmatched_keys_left = "info",
+      duplicate_keys_left = "warn",
+      duplicate_keys_right = "warn"
+    )
+  )
+```
+
+
+```{r}
+prism_vs_gr <- prism_drc |>
+  select(
+    pert_name, depmap_id,
+    prism_auc = auc, prism_ic50 = inflection,
+    prism_lower_limit = lower_limit,
+    prism_log2_ic50 = log2_ic50
+  ) |>
+  power_inner_join(
+    gr_cell_line_meta |>
+      select(depmap_id, cell_line_gr),
+    by = "depmap_id",
+    check = check_specs(
+      duplicate_keys_right = "warn"
+    )
+  ) |>
+  power_inner_join(
+    gr_combined |>
+      select(
+        cell_line_gr = cell_line,
+        agent, gr_dataset,
+        gr_aoc = GR_AOC,
+        gr_gr50 = GR50,
+        gr_grmax = GRmax
+      ),
+    by = c("cell_line_gr", "pert_name" = "agent"),
+    check = check_specs(
+      unmatched_keys_right = "info",
+      duplicate_keys_right = "warn"
+    )
+  )
+
+cor.test(
+  formula = ~ prism_auc + gr_aoc,
+  data = prism_vs_gr
+)
+
+p <- ggplot(
+  prism_vs_gr,
+  aes(
+    x = gr_aoc,
+    y = prism_auc,
+    color = gr_dataset
+  )
+) +
+  geom_point() +
+  geom_smooth(
+    aes(
+      color = NULL
+    ),
+    method = "lm"
+  ) +
+
+  labs(
+    x = "GR AOC",
+    y = "PRISM AUC"
+  )
+p
+
+ggsave(
+  file.path("plots", "prism", "comparison_gr_prism_aoc.pdf"),
+  p, width = 4, height = 3
+)
+
+p <- ggplot(
+  prism_vs_gr,
+  aes(
+    x = log2(gr_gr50),
+    y = prism_log2_ic50,
+    color = gr_dataset
+  )
+) +
+  geom_point()
+p
+
+ggsave(
+  file.path("plots", "prism", "comparison_gr_prism_log2_ic50.pdf"),
+  p, width = 4, height = 3
+)
+
+```
