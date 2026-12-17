@@ -1,0 +1,34 @@
+# Rendered reports and plot output
+*.html
+*_files/
+*_cache/
+*.pdf
+*.png
+
+# Data formats that should never be committed
+*.gz
+*.zip
+*.tar
+*.qs
+*.qs2
+*.rds
+*.RData
+*.rda
+*.xlsx
+*.csv
+*.tsv
+*.vcf
+*.bam
+*.bgz
+*.tbi
+
+# R / RStudio
+.Rproj.user/
+.Rhistory
+.RData
+.Ruserdata
+
+# Editor / OS / tooling
+.DS_Store
+.vscode/
+.claude/settings.local.json
