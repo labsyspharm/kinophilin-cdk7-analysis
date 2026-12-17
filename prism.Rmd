@@ -29,6 +29,7 @@ library(ggrastr)
 library(ashr)
 library(systemfonts)
 library(readxl)
+library(ggvenn)
 
 conflicts_prefer(
   dplyr::filter,
@@ -41,7 +42,7 @@ synapser::synLogin()
 syn <- synDownloader("~/data", .cache = TRUE)
 
 plot_dir <- here("plots", "prism")
-dir.create(plot_dir, showWarnings = FALSE)
+dir.create(plot_dir, showWarnings = FALSE, recursive = TRUE)
 
 result_dir <- here("prism")
 dir.create(result_dir, showWarnings = FALSE)
@@ -289,7 +290,9 @@ auc_comparison <- combn(
       depmap_id %in% cell_lines_filtered$depmap_id,
       "Included",
       "Excluded"
-    )
+    ),
+    aoc_1 = 1 - auc_1,
+    aoc_2 = 1 - auc_2
   )
 
 p <- ggplot(
@@ -407,6 +410,31 @@ withr::with_seed(
 ) |>
   unnest_wider(res)
 
+```
+
+### Difference in mean AUC between compounds
+
+```{r}
+auc_ttest <- auc_comparison |>
+  filter(filtered == "Included") |>
+  group_by(compound_1, compound_2) |>
+  summarize(
+    res = list(
+      wilcox.test(aoc_1, aoc_2, paired = TRUE) |>
+        broom::tidy() |>
+        mutate(
+          mean_1 = mean(aoc_1, na.rm = TRUE),
+          mean_2 = mean(aoc_2, na.rm = TRUE),
+          median_1 = median(aoc_1, na.rm = TRUE),
+          median_2 = median(aoc_2, na.rm = TRUE),
+          n = length(aoc_1)
+        )
+    ),
+    .groups = "drop"
+  ) |>
+  unnest(res)
+str(auc_ttest)
+auc_ttest
 ```
 
 ## Fitting lineage model
@@ -1029,6 +1057,16 @@ model_slopes <- model_slopes_shrunk |>
   mutate(
     direction = if_else(assay_value.trend > 0, "positive", "negative")
   )
+
+write_csv(
+  model_res_pairwise,
+  file.path(result_dir, "model_res_pairwise_v2.csv.gz")
+)
+write_csv(
+  model_slopes,
+  file.path(result_dir, "model_slopes_v2.csv.gz")
+)
+
 ```
 
 equivalence test for slopes indistinguishable from 0, use empirical null
@@ -1052,7 +1090,7 @@ distribution from ashr, where the mini
 #   min()
 min_delta <- model_slopes |>
       filter(padj > 0.1
-      ) |> summarize(null_quant = quantile(expression.trend, .975))
+      ) |> summarize(null_quant = quantile(assay_value.trend, .975))
 
 model_equivalence <- model_res_raw |>
   transmute(
@@ -1157,7 +1195,7 @@ qs_save(
 
 
 ```{r}
-model_mdr_included_res_pairwise_ <- model_res_raw_sans_mdr_filtering |>
+model_mdr_included_res_pairwise <- model_res_raw_sans_mdr_filtering |>
   bind_rows(.id = "dataset") |>
   transmute(
     dataset,
@@ -1182,8 +1220,77 @@ model_mdr_included_slopes <- model_res_raw_sans_mdr_filtering |>
     padj = p.adjust(p.value, method = "fdr"),
     direction = if_else(assay_value.trend > 0, "positive", "negative")
   )
+
+write_csv(
+  model_mdr_included_res_pairwise,
+  file.path(result_dir, "model_mdr_included_res_pairwise_v2.csv.gz")
+)
+
+write_csv(
+  model_mdr_included_slopes,
+  file.path(result_dir, "model_mdr_included_slopes_v2.csv.gz")
+)
 ```
 
+## Venn diagrams of significant hits
+
+```{r}
+dir.create(file.path(plot_dir, "venn"), showWarnings = FALSE, recursive = TRUE)
+
+compound_pairs <- tribble(
+  ~pert_name_1, ~pert_name_2,
+  "YNW-10-135", "YKL-5-124",
+  "YNW-10-135", "YNW-042",
+  "YKL-5-124", "YNW-042"
+)
+
+sig_genes <- model_slopes |>
+  filter(padj < 0.05)
+
+venn_combos <- crossing(
+  compound_pairs,
+  dataset = unique(model_slopes$dataset),
+  direction = c("positive", "negative")
+)
+
+pwalk(
+  venn_combos,
+  \(pert_name_1, pert_name_2, dataset, direction, ...) {
+    genes_1 <- sig_genes |>
+      filter(
+        .data$dataset == .env$dataset,
+        pert_name == pert_name_1,
+        .data$direction == .env$direction
+      ) |>
+      pull(gene)
+    genes_2 <- sig_genes |>
+      filter(
+        .data$dataset == .env$dataset,
+        pert_name == pert_name_2,
+        .data$direction == .env$direction
+      ) |>
+      pull(gene)
+
+    venn_list <- list(genes_1, genes_2)
+    names(venn_list) <- c(pert_name_1, pert_name_2)
+
+    p <- ggvenn(
+      venn_list,
+      fill_color = c("#4DBBD5", "#E64B35")
+    ) +
+      ggtitle(paste0(direction, " — ", dataset)) +
+      theme_void()
+
+    ggsave(
+      file.path(
+        plot_dir, "venn",
+        paste0("venn_", dataset, "_", pert_name_1, "_", pert_name_2, "_", direction, ".pdf")
+      ),
+      p, width = 3, height = 3
+    )
+  }
+)
+```
 
 ## Plot
 
@@ -1465,6 +1572,18 @@ ps <- group_modify(
         max.iter = 1e6,
         seed = 42
       ) +
+      geom_text(
+        aes(
+          x = if_else(direction == "positive", Inf, -Inf),
+          hjust = if_else(direction == "positive", 1, 0),
+          label = n,
+        ),
+        data = \(x) filter(x, padj < .05) |>
+          count(pert_name, direction),
+        y = Inf,
+        vjust = 1,
+        inherit.aes = FALSE
+      ) +
       scale_shape_manual(
         values = c(
           "none" = 16,
@@ -1506,12 +1625,14 @@ ps <- group_modify(
   }
 )
 
+dir.create(file.path(plot_dir, "volcano_slopes"), showWarnings = FALSE)
+
 pwalk(
   ps,
   \(dataset, p) {
     ggsave(
       file.path(plot_dir, "volcano_slopes", paste0(dataset, "_volcano_slopes.pdf")),
-      p, width = 7, height = 4
+      p, width = 6, height = 4
     )
   }
 )
@@ -1668,7 +1789,7 @@ ps <- group_modify(
         data = \(df) {
           # browser()
           arrange(df, padj_pairwise, p.value_pairwise) |>
-          group_by(direction_1, direction_2) |>
+          group_by(direction_1, direction_2, direction_combined) |>
           mutate(
             gene_label = if_else(
               direction_combined != "not significant" & cumsum(padj_pairwise < 0.05) <= 10,
@@ -2529,6 +2650,103 @@ ggsave(
 # )
 ```
 
+```{r}
+fgsea_res_long_relevant <- fgsea_res_long |>
+  filter(
+    model_type == "linear",
+    term %in% c("YKL-5-124", "YNW-042"),
+    dataset == "Expression",
+    !str_detect(pathway, coll("SARS")),
+    !str_detect(pathway, coll("INFLUENZA")),
+  )
+
+fgsea_res_top_comp <- fgsea_res_long_relevant |>
+  semi_join(
+    fgsea_res_long_relevant |>
+      group_by(term) |>
+      arrange(padj, pval) |>
+      filter(
+        padj < 0.05,
+        is_main
+      ) |>
+      slice_head(n = 20),
+    by = "pathway"
+  ) |>
+  mutate(
+    padj_cut = cut(
+      padj,
+      breaks = c(-Inf, 0.001, 0.01, 0.05, Inf),
+      labels = c("<0.001", "<0.01", "<0.05", "ns")
+    ) |>
+      fct_rev(),
+    pathway_display = str_replace_all(pathway, coll("_"), " ") |>
+      str_sub(start = 3) |>
+      str_wrap(width = 50)
+      # str_trunc(width = 60)
+  ) |>
+  drop_na(signed_p) |>
+  cluster_df(
+    pathway_display, term, signed_p
+  )
+
+
+p <- ggplot(
+  fgsea_res_top_comp,
+  aes(
+    x = term,
+    y = fct_rev(pathway_display)
+  )
+) +
+  geom_point(
+    aes(
+      color = NES,
+      size = padj_cut
+    ),
+    shape = 16,
+    alpha = 1
+  ) +
+  paletteer::scale_color_paletteer_c(
+    "ggthemes::Red-Blue Diverging",
+    limits = c(-max(abs(fgsea_res_top_comp$NES)), max(abs(fgsea_res_top_comp$NES))),
+    oob = scales::squish,
+    direction = -1
+  ) +
+  scale_size_manual(
+    values = c(
+      "<0.001" = 3,
+      "<0.01" = 1.5,
+      "<0.05" = 1,
+      "ns" = 0.5
+    )
+  ) +
+  labs(
+    x = NULL, y = NULL,
+    color = "Normalized enrichment score",
+    size = "Adjusted p"
+  ) +
+  scale_x_discrete(position = "top") +
+  theme_minimal(base_size = 10) +
+  theme(
+    text = element_text(color = "black"),
+    axis.text.x = element_text(angle = 90),
+    panel.grid.major.x = element_blank(),
+    # axis.line.x = element_blank(),
+    axis.text.y = element_text(
+      color = "black",
+      lineheight = .65
+    ),
+    legend.position = "bottom",
+    legend.box = "vertical"
+  )
+
+p
+
+ggsave(
+  file.path(plot_dir, "enrichment", "fgsea_slopes_comparison_ykl_5_124_vs_ynw_042.pdf"),
+  p, width = 4.2, height = 7.5
+)
+```
+
 
 ```{r}
 
@@ -2717,138 +2935,40 @@ saveWorkbook(
 )
 ```
 
-* Color points in Volcano by direction
-* Plot comparison between slopes separately for both compounds, slope in compound
-  vs slope difference YKL vs YNW
+## Make supplementary table
 
-
-## Compare PRISM vs GR
+### YKL-5-124 vs YNW-10-135
 
 ```{r}
-gr_breast_raw <- syn("syn75379964") |>
-  read_excel()
-
-gr_ovarian_raw <- syn("syn68499802") %>%
-  read_csv() %>%
-  mutate(neglog_GR50 = -log10(GR50)) %>%
-  select(
-    cell_line, agent, GR50, GRmax, GR_AOC, neglog_GR50
-  )
-
-gr_combined <- bind_rows(
-  breast = gr_breast_raw,
-  ovarian = gr_ovarian_raw,
-  .id = "gr_dataset"
-)
-
-gr_cell_line_meta <- bind_rows(
-  select(gr_breast_raw, cell_line),
-  select(gr_ovarian_raw, cell_line)
-) |>
-  distinct() |>
+model_slopes_supp <- model_slopes |>
+  filter(
+    dataset == "Expression",
+    pert_name %in% c("YKL-5-124", "YNW-10-135")
+  ) |>
   transmute(
-    cell_line_gr = cell_line,
-    cell_line_gr_norm = str_remove(cell_line_gr, "[^0-9A-Za-z]+") |>
-      str_to_upper()
-  ) |>
-  power_inner_join(
-    cell_line_meta |>
-      transmute(
-        depmap_id,
-        lineage,
-        stripped_cell_line_name,
-        cell_line_depmap_norm = str_remove(stripped_cell_line_name, "[^0-9A-Za-z]+") |>
-          str_to_upper(),
-        cell_line_depmap = cell_line_name
-      ),
-    by = c("cell_line_gr_norm" = "cell_line_depmap_norm"),
-    check = check_specs(
-      unmatched_keys_left = "info",
-      duplicate_keys_left = "warn",
-      duplicate_keys_right = "warn"
-    )
-  )
-```
-
-
-```{r}
-prism_vs_gr <- prism_drc |>
-  select(
-    pert_name, depmap_id,
-    prism_auc = auc, prism_ic50 = inflection,
-    prism_lower_limit = lower_limit,
-    prism_log2_ic50 = log2_ic50
-  ) |>
-  power_inner_join(
-    gr_cell_line_meta |>
-      select(depmap_id, cell_line_gr),
-    by = "depmap_id",
-    check = check_specs(
-      duplicate_keys_right = "warn"
-    )
-  ) |>
-  power_inner_join(
-    gr_combined |>
-      select(
-        cell_line_gr = cell_line,
-        agent, gr_dataset,
-        gr_aoc = GR_AOC,
-        gr_gr50 = GR50,
-        gr_grmax = GRmax
-      ),
-    by = c("cell_line_gr", "pert_name" = "agent"),
-    check = check_specs(
-      unmatched_keys_right = "info",
-      duplicate_keys_right = "warn"
-    )
-  )
-
-cor.test(
-  formula = ~ prism_auc + gr_aoc,
-  data = prism_vs_gr
-)
-
-p <- ggplot(
-  prism_vs_gr,
-  aes(
-    x = gr_aoc,
-    y = prism_auc,
-    color = gr_dataset
-  )
-) +
-  geom_point() +
-  geom_smooth(
-    aes(
-      color = NULL
+    pert_name = recode(
+      pert_name,
+      "YKL-5-124" = "YKL-5-124",
+      "YNW-10-135" = "Kinophilin2"
     ),
-    method = "lm"
-  ) +
-
-  labs(
-    x = "GR AOC",
-    y = "PRISM AUC"
+    gene,
+    expression_trend = assay_value.trend,
+    p.value, padj,
+    intercept, statistic,
+    direction = case_when(
+      padj > .05 ~ "not significant",
+      direction == "negative" ~ "resistance",
+      direction == "positive" ~ "sensitivity",
+      TRUE ~ NA_character_
+    )
   )
-p
 
-ggsave(
-  file.path("plots", "prism", "comparison_gr_prism_aoc.pdf"),
-  p, width = 4, height = 3
+wb <- createWorkbook()
+addWorksheet(wb, "AOC vs expression")
+writeDataTable(wb, "AOC vs expression", model_slopes_supp, tableStyle = "TableStyleLight1")
+saveWorkbook(
+  wb,
+  file.path(result_dir, "cdk7_prism_expression_model_supplementary.xlsx"),
+  overwrite = TRUE
 )
-
-p <- ggplot(
-  prism_vs_gr,
-  aes(
-    x = log2(gr_gr50),
-    y = prism_log2_ic50,
-    color = gr_dataset
-  )
-) +
-  geom_point()
-p
-
-ggsave(
-  file.path("plots", "prism", "comparison_gr_prism_log2_ic50.pdf"),
-  p, width = 4, height = 3
-)
-
 ```
