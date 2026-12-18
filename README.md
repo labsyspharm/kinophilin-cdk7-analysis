@@ -1,8 +1,7 @@
 # Kinophilin CDK7 inhibitor PRISM analysis
 
-Analysis of PRISM cell line viability profiling for YKL-5-124 and analogs
-(YNW-042, YNW-10-135, ...) against DepMap biomarkers (expression, CRISPR,
-dependency) and with pathway enrichment (FORA / FGSEA).
+Analysis of PRISM cell line viability profiling for YKL-5-124 and its analog
+Kinophilin2 against DepMap biomarkers and pathway enrichment.
 
 Scripts:
 - `prism.Rmd` — the full analysis. Reproduces all figures and tables in the manuscript.
@@ -22,10 +21,8 @@ downloaded the first time. You need a Synapse account, and you must be logged in
 | Synapse ID    | Contents                                        |
 |---------------|-------------------------------------------------|
 | `syn73616950` | PRISM MTS030 results (zip)                      |
-| `syn74766124` | PRISM MTS031 results (zip, includes YNW-042)    |
 | `syn73616961` | PRISM YKL-5-124 results (zip)                   |
 | `syn73615969` | DepMap biomarker matrices (HDF5)                |
-| `syn75113176` | DepMap gene dependency scores (CSV)             |
 | `syn73674394` | DepMap cell line metadata (CSV)                 |
 
 ## Runtime
@@ -66,8 +63,6 @@ Synapse access:
 - **synapser** — the official Synapse R client, distributed through Sage
   Bionetworks' own repository rather than CRAN:
   `install.packages("synapser", repos = c("http://ran.synapse.org", "https://cloud.r-project.org"))`.
-  Requires a (free) Synapse account; log in once with `synapser::synLogin()`
-  (or set up a personal access token).
 - **synExtra** — helper functions for downloading and caching Synapse files,
   installed from GitHub: `remotes::install_github("ArtemSokolov/synExtra")`.
 
